@@ -49,7 +49,9 @@ def _digest(value, length):
 
 def canonical_tlsa(raw):
     """Serialize a TLSA input into the bytes a resolver cache compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        raw, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -88,11 +90,11 @@ def parse_owner(raw):
     port = labels[0][1:]
     if not port.isdigit():
         raise ValueError(ERROR)
-    _int(int(port), 0, 65535)
+    _int(int(port), 1, 65535)
     proto = labels[1]
     if not proto.startswith("_"):
         raise ValueError(ERROR)
-    if proto[1:] not in PROTOS + ("sctp",):
+    if proto[1:] not in PROTOS:
         raise ValueError(ERROR)
     domain = ".".join(labels[2:])
     if domain != domain.lower() or domain.count(".") < 1:
@@ -133,7 +135,7 @@ def check_records(state):
     if state.get("state") != "owner":
         return state
     raw = state["source"]["records"]
-    if not 1 <= len(raw) <= 6:
+    if not 1 <= len(raw) <= MAX_RECORDS:
         raise ValueError(ERROR)
     records = []
     seen = []
@@ -143,8 +145,10 @@ def check_records(state):
         usage = _int(item["usage"], 0, 3)
         selector = _int(item["selector"], 0, 1)
         matching = _int(item["matching"], 1, 2)
-        data = _digest(item["data"], 64)
+        data = _digest(item["data"], DIGEST_LENGTH[matching])
         key = (usage, selector, matching, data)
+        if key in seen:
+            raise ValueError(ERROR)
         seen.append(key)
         records.append(
             {"usage": usage, "selector": selector, "matching": matching, "data": data}
@@ -164,8 +168,8 @@ def check_association(state):
     if state.get("state") != "record":
         return state
     for item in state["records"]:
-        prefix = "cert"
-        field = "%s_%s" % (prefix, DIGEST_FIELD[item["matching"]])
+        side = "cert" if item["selector"] == 0 else "spki"
+        field = "%s_%s" % (side, DIGEST_FIELD[item["matching"]])
         if item["data"] != state["cert"][field]:
             raise ValueError(ERROR)
     out = dict(state)
@@ -184,9 +188,10 @@ def judge_policy(state, policy=DEFAULT_POLICY):
         return state
     usages = state["usages"]
     if policy == "strict":
-        if len(usages) != 0:
-            raise ValueError(ERROR)
-        if not any(usage in USAGES for usage in usages):
+        # Strict mode: every record must share one usage, and that usage must
+        # be one of the two DANE usages (DANE-TA=2, DANE-EE=3). Pure PKIX
+        # usages (0, 1) and mixed usage sets are refused.
+        if len(usages) != 1 or usages[0] not in DANE_USAGES:
             raise ValueError(ERROR)
     weak = len(usages) != 1 or not any(usage == 3 for usage in usages)
     out = dict(state)
@@ -203,7 +208,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "domain": "",
         "usages": [],
         "weak": False,
